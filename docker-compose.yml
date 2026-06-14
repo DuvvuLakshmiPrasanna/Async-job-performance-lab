@@ -1,0 +1,99 @@
+x-app-env: &app-env
+  DATABASE_URL: postgres://postgres:postgres@postgres:5432/jobsdb
+  REDIS_URL: redis://redis:6379
+  API_PORT: ${API_PORT:-3000}
+  PORT: ${PORT:-3000}
+  CRON_INTERVAL_MS: ${CRON_INTERVAL_MS:-10000}
+  ADVISORY_LOCK_ENABLED: ${ADVISORY_LOCK_ENABLED:-true}
+  ENABLE_ADVISORY_LOCKS: ${ENABLE_ADVISORY_LOCKS:-true}
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: jobsdb
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d jobsdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # Web API: dispatcher for both the Cron and Queue pathways. Also runs the
+  # database migration on startup and serves the BullBoard dashboard at
+  # /admin/queues.
+  api:
+    build: .
+    environment:
+      <<: *app-env
+      WORKER_ID: api
+    ports:
+      - "3001:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: sh -c "npm run migrate && npm run start:api"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # Cron Service: polls Postgres for type='CRON' PENDING jobs every
+  # CRON_INTERVAL_MS, processing them sequentially with optional advisory
+  # locking.
+  cron-worker:
+    build: .
+    environment:
+      <<: *app-env
+      WORKER_ID: cron-worker
+    depends_on:
+      api:
+        condition: service_healthy
+    command: sh -c "npm run start:cron"
+
+  # Queue Worker (instance 1): BullMQ worker for the Queue pathway.
+  queue-worker-1:
+    build: .
+    environment:
+      <<: *app-env
+      WORKER_ID: queue-worker-1
+    depends_on:
+      api:
+        condition: service_healthy
+    command: sh -c "npm run start:queue"
+
+  # Queue Worker (instance 2): a second worker to demonstrate a distributed
+  # worker cluster (combined effective concurrency = 2 * QUEUE_CONCURRENCY).
+  queue-worker-2:
+    build: .
+    environment:
+      <<: *app-env
+      WORKER_ID: queue-worker-2
+    depends_on:
+      api:
+        condition: service_healthy
+    command: sh -c "npm run start:queue"
+
+volumes:
+  pgdata:
